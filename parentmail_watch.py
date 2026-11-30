@@ -417,24 +417,36 @@ def extract_message(item: dict[str, Any], school_id: str | None) -> dict[str, An
             "item": item, "school_id": school_id}
 
 
-def visible_docx_nodes(node: ET.Element):
+OOXML_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+
+
+def visible_ooxml_nodes(node: ET.Element, *, supported_choices=None):
     """Walk one OOXML AlternateContent branch rather than Choice and Fallback."""
-    mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+    mc = OOXML_MC
     image_tags = {"{http://schemas.openxmlformats.org/drawingml/2006/main}blip",
                   "{urn:schemas-microsoft-com:vml}imagedata"}
-    if node.tag == mc + "AlternateContent":
-        choice = next((child for child in node if child.tag == mc + "Choice"
-                       and any(descendant.tag in image_tags for descendant in child.iter())), None)
-        if choice is None:
-            choice = next((child for child in node if child.tag == mc + "Choice"), None)
-        if choice is None:
-            choice = next((child for child in node if child.tag == mc + "Fallback"), None)
-        if choice is not None:
-            yield from visible_docx_nodes(choice)
-        return
-    yield node
-    for child in node:
-        yield from visible_docx_nodes(child)
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if current.tag == mc + "AlternateContent":
+            choices = [child for child in current if child.tag == mc + "Choice"]
+            if supported_choices is not None:
+                choice = next((child for child in choices if child in supported_choices), None)
+            elif choices:
+                choice = choices[0]
+                choice = next((child for child in choices
+                               if any(item.tag in image_tags for item in child.iter())), choice)
+            else:
+                choice = None
+            if choice is None:
+                choice = current.find(mc + "Fallback")
+            if choice is not None:
+                pending.append(choice)
+            elif supported_choices is not None:
+                yield current  # The PPTX caller can flag a skipped compatibility block.
+        else:
+            yield current
+            pending.extend(reversed(current))
 
 
 MAX_PDF_OCR_PAGES = 4
@@ -443,10 +455,201 @@ MAX_PDF_OCR_PAGE_SECONDS = 30
 MAX_IMAGE_OCR_BYTES = 8_000_000
 
 
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+PPTX_P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+PPTX_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+PPTX_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PPTX_R = "{" + PPTX_REL + "}"
+PPTX_PACKAGE_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+PPTX_STRICT_BASE = "http://purl.oclc.org/ooxml/"
+PPTX_STRICT_REL = PPTX_STRICT_BASE + "officeDocument/relationships"
+PPTX_STRICT_NAMESPACES = {
+    "{" + PPTX_STRICT_BASE + "presentationml/main": PPTX_P,
+    "{" + PPTX_STRICT_BASE + "drawingml/main": PPTX_A,
+    "{" + PPTX_STRICT_REL: PPTX_R,
+}
+PPTX_UNDERSTOOD_NAMESPACES = {namespace[1:] for namespace in
+                              (*PPTX_STRICT_NAMESPACES, PPTX_P[:-1], PPTX_A[:-1], PPTX_R[:-1])}
+MAX_PPTX_SLIDES = 64
+MAX_PPTX_TEXT = 60_000
+PPTX_MEMBER_ERRORS = (LookupError, ValueError, ET.ParseError, zipfile.BadZipFile,
+                      RuntimeError, OSError, EOFError, zlib.error)
+
+
+class PptxTreeBuilder(ET.TreeBuilder):
+    def __init__(self, supported_choices):
+        super().__init__()
+        self.supported_choices = supported_choices
+        self.namespaces = {}
+
+    def start_ns(self, prefix, uri):
+        self.namespaces.setdefault(prefix, []).append(uri)
+
+    def end_ns(self, prefix):
+        self.namespaces[prefix].pop()
+        if not self.namespaces[prefix]:
+            del self.namespaces[prefix]
+
+    def start(self, tag, attrs):
+        element = super().start(tag, attrs)
+        if self.supported_choices is not None and tag == OOXML_MC + "Choice":
+            prefixes = attrs.get("Requires", "").split()
+            if prefixes and all(self.namespaces.get(prefix, (None,))[-1] in PPTX_UNDERSTOOD_NAMESPACES
+                                for prefix in prefixes):
+                self.supported_choices.add(element)
+        return element
+
+    def doctype(self, name, pubid, system):
+        raise ValueError("DTD not allowed in PowerPoint XML")
+
+
+def read_pptx_member(archive, path, limit):
+    member = archive.getinfo(path)
+    if member.file_size > limit:
+        raise ValueError("PowerPoint member exceeds size limit")
+    if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("Unsupported PowerPoint ZIP compression")
+    return archive.read(member)
+
+
+def read_pptx_xml(archive, path, supported_choices=None):
+    def normalize(name):
+        namespace, _, local = name.partition("}")
+        prefix = PPTX_STRICT_NAMESPACES.get(namespace)
+        return prefix + local if prefix else name
+
+    data = read_pptx_member(archive, path, 1_000_000)
+    root = ET.fromstring(data, parser=ET.XMLParser(target=PptxTreeBuilder(supported_choices)))
+    for node in root.iter():
+        node.tag = normalize(node.tag)
+        for key in tuple(node.attrib):
+            mapped = normalize(key)
+            if mapped != key:
+                node.attrib[mapped] = node.attrib.pop(key)
+    return root
+
+
+def pptx_relationships(archive, source, kind, allowed_dir):
+    folder, name = posixpath.split(source)
+    root = read_pptx_xml(archive, f"{folder}/_rels/{name}.rels")
+    paths = {}
+    for rel in root.findall(PPTX_PACKAGE_REL + "Relationship"):
+        target = rel.get("Target", "")
+        if (rel.get("Type") not in (f"{PPTX_REL}/{kind}", f"{PPTX_STRICT_REL}/{kind}")
+                or rel.get("TargetMode", "Internal").lower() != "internal"
+                or re.search(r"[:\\?#%\x00-\x1f]", target)):
+            continue
+        path = posixpath.normpath(target.lstrip("/") if target.startswith("/")
+                                  else posixpath.join(folder, target))
+        if path.startswith(allowed_dir + "/"):
+            paths[rel.get("Id")] = path
+    return paths
+
+
+def extract_pptx_text(data: bytes) -> tuple[str, str]:
+    """Read slide text and local PNG/JPEG previews without rendering Office objects."""
+    if len(data) > 25_000_000:
+        return "", "unavailable_or_failed"
+    parts = []
+    size = 0
+    incomplete = used_ocr = False
+    deadline = time.monotonic() + 20
+    image_count = 0
+
+    def append(value):
+        nonlocal size, incomplete
+        if not value:
+            return
+        remaining = max(0, MAX_PPTX_TEXT - size)
+        incomplete |= len(value) > remaining
+        if remaining:
+            parts.append(value[:remaining])
+            size += min(remaining, len(value)) + 1
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            presentation = "ppt/presentation.xml"
+            deck = read_pptx_xml(archive, presentation)
+            slide_list = deck.find(PPTX_P + "sldIdLst")
+            if slide_list is None or not len(slide_list):
+                return "", "unavailable_or_failed"
+            slides = pptx_relationships(archive, presentation, "slide", "ppt/slides")
+            incomplete = len(slide_list) > MAX_PPTX_SLIDES
+            for number, slide_id in enumerate(slide_list[:MAX_PPTX_SLIDES], 1):
+                if size >= MAX_PPTX_TEXT:
+                    incomplete = True
+                    break
+                path = slides.get(slide_id.get(PPTX_R + "id"))
+                try:
+                    if path is None:
+                        raise ValueError("Missing slide target")
+                    supported_choices = set()
+                    slide = read_pptx_xml(archive, path, supported_choices)
+                    content = slide.find(PPTX_P + "cSld")
+                    if content is None or content.find(PPTX_P + "spTree") is None:
+                        raise ValueError("Missing slide shapes")
+                    nodes = list(visible_ooxml_nodes(content, supported_choices=supported_choices))
+                except PPTX_MEMBER_ERRORS:
+                    incomplete = True
+                    continue
+                incomplete |= any(node.tag in (PPTX_P + "oleObj", OOXML_MC + "AlternateContent") for node in nodes)
+                # Concatenate runs before whitespace normalization (e.g. ordinal suffixes).
+                started_slide = False
+                for paragraph in (node for node in nodes if node.tag == PPTX_A + "p"):
+                    runs = (" " if run.tag == PPTX_A + "br" else run.findtext(PPTX_A + "t", "")
+                            for run in paragraph if run.tag in (PPTX_A + "r", PPTX_A + "fld", PPTX_A + "br"))
+                    native = " ".join("".join(runs).split())
+                    if native:
+                        if not started_slide:
+                            append(f"[Slide {number}]")
+                            started_slide = True
+                        append(native)
+                pictures = [node for node in nodes if node.tag == PPTX_A + "blip"]
+                if not pictures:
+                    continue
+                try:
+                    images = pptx_relationships(archive, path, "image", "ppt/media")
+                except PPTX_MEMBER_ERRORS:
+                    images = {}
+                for picture in pictures:
+                    media = images.get(picture.get(PPTX_R + "embed"))
+                    remaining = deadline - time.monotonic()
+                    if (not media or not media.lower().endswith((".jpg", ".jpeg", ".png"))
+                            or image_count >= 4 or remaining <= 0 or size >= MAX_PPTX_TEXT):
+                        incomplete = True
+                        continue
+                    image_count += 1
+                    try:
+                        payload = read_pptx_member(archive, media, MAX_IMAGE_OCR_BYTES)
+                    except PPTX_MEMBER_ERRORS:
+                        incomplete = True
+                        continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        incomplete = True
+                        continue
+                    used_ocr = True
+                    recovered, complete = ocr_docx_image(
+                        payload, timeout=min(8, remaining), formats=("JPEG", "PNG"),
+                        reject_animated_png=True,
+                    )
+                    incomplete |= not complete
+                    if recovered:
+                        append(f"[Slide {number} image OCR]\n{recovered}\n[/Slide {number} image OCR]")
+    except PPTX_MEMBER_ERRORS:
+        return "", "unavailable_or_failed"
+    if incomplete:
+        parts.append("[PowerPoint extraction incomplete: some text, slides or images could not be read; check original attachment]")
+    method = "pptx-ooxml+ocr-incomplete" if incomplete else "pptx-ooxml+ocr" if used_ocr else "pptx-ooxml"
+    return "\n".join(parts), method
+
+
 def extract_attachment_text(data: bytes, filename: str, mime_type: str) -> tuple[str, str]:
     """Extract searchable text without rejecting non-PDF attachments."""
     lower_name = filename.lower()
     mime = (mime_type or "").lower()
+    if mime.split(";", 1)[0].strip() == PPTX_MIME or lower_name.endswith(".pptx"):
+        return extract_pptx_text(data)
     if mime == "application/pdf" or lower_name.endswith(".pdf"):
         try:
             from pypdf import PdfReader
@@ -517,7 +720,7 @@ def extract_attachment_text(data: bytes, filename: str, mime_type: str) -> tuple
                 incomplete = False
                 image_count = 0
                 words = []
-                for node in visible_docx_nodes(root):
+                for node in visible_ooxml_nodes(root):
                     if node.tag == w + "p":
                         if words:
                             parts.append(text(" ".join(words)))
