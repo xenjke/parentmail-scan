@@ -16,7 +16,7 @@ Deterministic, read-only IRIS ParentMail monitor for Home Assistant/Hermes cron.
 - Playwright Python package and a Chromium executable
 - `pypdf` for PDF text layers
 - Poppler (`pdftoppm`) for rendering scanned PDF pages
-- Pillow and Tesseract with English language data for scanned PDF pages, images in DOCX, and JPEG/PNG attachments
+- Pillow and Tesseract with English language data for scanned PDF pages, images in DOCX/PPTX, and JPEG/PNG attachments
 
 Example:
 
@@ -49,6 +49,14 @@ tables in document order. Transparent images are composited onto white before OC
 If an embedded image is unreadable, too large, or the OCR dependencies are missing,
 the text includes an explicit incomplete-OCR marker instead of claiming no dates exist.
 Images are limited in count/size and OCR has a per-image timeout.
+
+PowerPoint (`.pptx`) extraction reads native slide text in presentation order and
+OCRs referenced static PNG/JPEG images locally, even on slides with native text.
+It never opens linked images or executes embedded objects. Unreadable images,
+unsupported previews (such as EMF), and extraction limits are flagged while
+keeping any recovered text. Limits include 64 slides, four raster OCR attempts,
+eight seconds per Tesseract invocation, and a 20-second soft OCR budget. This
+does not render slides in PowerPoint or support legacy `.ppt` files.
 
 Standalone JPEG and static PNG attachments use the same local OCR pipeline,
 including white compositing for transparent PNGs. The collector selects them by
